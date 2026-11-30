@@ -101,7 +101,7 @@ from field_prefs import filter_aggregate_payload, load_prefs
 # Global cache for Nexus preferences
 _NEXUS_PREFS_CACHE = None
 
-app = FastAPI(title="Mod Manager Backend", version="0.8.0")
+app = FastAPI(title="Mod Manager Backend", version="0.8.1")
 
 # Register character API routes
 from core.api.characters import router as characters_router
@@ -3222,6 +3222,14 @@ def submit_nxm_handoff(payload: Optional[Dict[str, Any]] = Body(default=None)) -
 	if not isinstance(nxm_value, str) or not nxm_value.strip():
 		raise HTTPException(status_code=400, detail="nxm field is required")
 	
+	# WARNING level on purpose: backend.log only records WARNING+, and without
+	# this line there was no way to tell whether a "Mod Manager Download" click
+	# ever reached the backend. The query (download key) is not logged.
+	logger.warning(
+		"[nxm_handoff] link received: %s (query params: %s)",
+		nxm_value.split("?", 1)[0],
+		",".join(sorted(urllib.parse.parse_qs(nxm_value.split("?", 1)[1]).keys())) if "?" in nxm_value else "none",
+	)
 	# DEBUG: Log the exact URL received
 	logger.info("[NXM DEBUG] ===== RECEIVED NXM URL =====")
 	logger.info("[NXM DEBUG] Full URL: %s", nxm_value)
@@ -3320,6 +3328,10 @@ def submit_nxm_handoff(payload: Optional[Dict[str, Any]] = Body(default=None)) -
 	_eager_resolve_mod_name(record, nxm_request)
 
 
+	logger.warning(
+		"[nxm_handoff] handoff created id=%s game=%s mod_id=%s file_id=%s; waiting for the app to start the download",
+		record["id"], nxm_request.game_domain, nxm_request.mod_id, nxm_request.file_id,
+	)
 	logger.info(
 		"[nxm_handoff] received id=%s game=%s mod_id=%s file_id=%s query_params=%s",
 		record["id"],
@@ -3691,6 +3703,7 @@ def check_mod_update(mod_id: int) -> Dict[str, Any]:
 @app.post("/api/nxm/handoff/{handoff_id}/ingest")
 def ingest_nxm_handoff(handoff_id: str, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
 	import sys
+	logger.warning("[nxm_handoff] app started download for handoff %s", handoff_id)
 	print(f"\n{'='*80}", file=sys.stderr)
 	print(f"[INGEST START] Handoff ID: {handoff_id}", file=sys.stderr)
 	print(f"[INGEST START] Payload: {payload}", file=sys.stderr)
@@ -5975,7 +5988,7 @@ def _search_mod_id_remote(name: str, api_key: str, game: str = DEFAULT_GAME) -> 
 	url = f"https://api.nexusmods.com/v1/games/{game}/mods.json?{params}"
 	headers = {
 		"apikey": api_key,
-		"User-Agent": "Project_ModManager_Rivals/0.8.0",
+		"User-Agent": "Project_ModManager_Rivals/0.8.1",
 		"Application-Name": "Project_ModManager_Rivals",
 	}
 	req = urllib.request.Request(url, headers=headers, method="GET")
@@ -6282,7 +6295,7 @@ def _resolve_nexus_download_candidates(
 	if api_key:
 		headers["apikey"] = api_key
 		headers["Application-Name"] = "MarvelRivalsModManager"
-		headers["Application-Version"] = "0.8.0"
+		headers["Application-Version"] = "0.8.1"
 	req = urllib.request.Request(api_url, headers=headers, method="GET")
 	try:
 		with urllib.request.urlopen(req, timeout=30) as resp:

@@ -269,6 +269,28 @@ def main(argv=None) -> int:
                         continue
                     processed += 1
                     log.info("[%s] Found %d pak(s) in archive", name, len(pak_map))
+                    if not contents and pak_source_dir:
+                        # Downloads ingested before nested-archive support have an
+                        # empty contents list ("Full Pack" zips of zips). Fill it in
+                        # from the extracted tree so they can be enabled and the
+                        # ~mods scan can recognise them as active.
+                        found: List[str] = []
+                        for dirpath, _dirs, files in os.walk(pak_source_dir):
+                            for fn in files:
+                                if fn.lower().endswith((".pak", ".utoc", ".ucas")):
+                                    rel = os.path.relpath(os.path.join(dirpath, fn), pak_source_dir)
+                                    found.append(rel.replace("\\", "/"))
+                        contents = collapse_pak_bundle(sorted(found))
+                        if contents:
+                            try:
+                                cur.execute(
+                                    "UPDATE local_downloads SET contents = ? WHERE id = ?",
+                                    (json.dumps(contents, ensure_ascii=False), download_id),
+                                )
+                                conn.commit()
+                                log.info("[%s] Recovered %d pak(s) from nested archives", name, len(contents))
+                            except Exception:
+                                log.debug("[%s] Failed to persist recovered contents", name, exc_info=True)
                     # Ensure mod_id respects FK; None when no row in mods
                     resolved_mod_id: Optional[int] = None
                     if mod_id is not None:

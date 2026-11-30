@@ -1122,10 +1122,41 @@ fn get_backend_port(config: tauri::State<BackendConfig>) -> u16 {
     config.port
 }
 
+/// Append a line to <APPDATA>/com.rivalnxt.modmanager/logs/nxm.log.
+/// The Rust shell's println!/eprintln! output is invisible in release builds,
+/// so a "Mod Manager Download" link that never reached the backend left no trace.
+fn nxm_log(msg: &str) {
+    use std::io::Write;
+    let base = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("com.rivalnxt.modmanager").join("logs");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("nxm.log")) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", ts, msg);
+    }
+}
+
+/// Drop the query string (download key / user id) before logging a URL.
+fn nxm_redact(url: &str) -> String {
+    match url.split_once('?') {
+        Some((head, q)) => {
+            let names: Vec<&str> = q.split('&').map(|kv| kv.split('=').next().unwrap_or("")).collect();
+            format!("{}?[{}]", head, names.join(","))
+        }
+        None => url.to_string(),
+    }
+}
+
 // Tauri command to handle NXM protocol URLs
 #[tauri::command]
 async fn handle_nxm_url(url: String, app_handle: AppHandle) -> Result<String, String> {
     println!("[NXM] Received URL: {}", url);
+    nxm_log(&format!("received {}", nxm_redact(&url)));
     
     // Forward the NXM URL to the backend API
     let client = reqwest::Client::new();
@@ -1152,11 +1183,13 @@ async fn handle_nxm_url(url: String, app_handle: AppHandle) -> Result<String, St
             Ok(response) => {
                 if response.status().is_success() {
                     println!("[NXM] Successfully forwarded to backend on try {}", 31 - retries);
+                    nxm_log(&format!("forwarded to backend on try {}", 31 - retries));
                     return Ok(format!("NXM URL forwarded to backend: {}", url));
                 } else {
                     let status = response.status();
                     let err_body = response.text().await.unwrap_or_default();
                     eprintln!("[NXM] Backend returned error status {}: {}", status, err_body);
+                    nxm_log(&format!("backend rejected link: {} {}", status, err_body));
                     return Err(format!("Backend returned error: {} - {}", status, err_body));
                 }
             }
@@ -1173,6 +1206,7 @@ async fn handle_nxm_url(url: String, app_handle: AppHandle) -> Result<String, St
     }
     
     eprintln!("[NXM] Failed to forward URL after all retries. Last error: {}", last_err);
+    nxm_log(&format!("backend unreachable after retries: {}", last_err));
     Err(format!("Failed to contact backend after retries: {}", last_err))
 }
 
@@ -1531,6 +1565,7 @@ fn main() {
             }
             
             // Handle nxm:// URLs from the second instance
+            nxm_log(&format!("second instance launched with {} arg(s)", args.len()));
             for arg in args.iter().skip(1) {  // Skip the executable path
                 if arg.starts_with("nxm://") {
                     let url = arg.clone();
@@ -1604,6 +1639,9 @@ fn main() {
                         .collect();
                     
                     println!("Deep link received: {}", url_strings.join(", "));
+                    for u in &url_strings {
+                        nxm_log(&format!("deep link event: {}", nxm_redact(u)));
+                    }
                     
                     // Handle NXM URLs
                     for url_str in url_strings {

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 
+import atexit
 import os
 import shutil
+import tempfile
+import threading
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -84,7 +87,7 @@ def _archive_type(archive_path: str) -> str:
     return "unknown"
 
 
-def list_entries(archive_path: str) -> List[str]:
+def _list_entries_raw(archive_path: str) -> List[str]:
     typ = _archive_type(archive_path)
     if typ == "zip":
         try:
@@ -118,7 +121,7 @@ def list_entries(archive_path: str) -> List[str]:
     else:
         raise RuntimeError(f"Unsupported archive type for listing: {archive_path}")
 
-def extract_archive(archive_path: str, dest_dir: str) -> List[str]:
+def _extract_archive_raw(archive_path: str, dest_dir: str) -> List[str]:
     """Extract entire archive into dest_dir and return list of extracted file paths (relative to dest_dir)."""
     Path(dest_dir).mkdir(parents=True, exist_ok=True)
     typ = _archive_type(archive_path)
@@ -261,7 +264,7 @@ def _cleanup_empty_parents(child: Path, stop: Path) -> None:
         current = current.parent
 
 
-def extract_member(archive_path: str, member_path: str, dest_path: str) -> None:
+def _extract_member_raw(archive_path: str, member_path: str, dest_path: str) -> None:
     """Extract a single member to dest_path. Works for zip, 7z, and rar using pure Python libs."""
     dstdir = Path(dest_path).parent
     dstdir.mkdir(parents=True, exist_ok=True)
@@ -341,3 +344,143 @@ def extract_member(archive_path: str, member_path: str, dest_path: str) -> None:
                     raise RuntimeError(f"rar member extraction failed after reconfiguration: {e2}")
     else:
         raise RuntimeError(f"Unsupported archive type for member extraction: {archive_path}")
+
+
+
+# ---------------------------------------------------------------------------
+# Nested archives ("Full Pack" / "All Versions" / "support+content" uploads)
+# ---------------------------------------------------------------------------
+# Many mods ship a zip that contains MORE zips/rars (one per variant). The
+# original code only looked one level deep, so those downloads ingested with
+# no .pak files: no conflict data, nothing to enable from the app, and the
+# ~mods scan could never mark them active. Inner archives are now expanded in
+# place into a folder named after the inner archive ("Variant A.zip" ->
+# "Variant A/..."), and listing / member extraction use the same layout.
+
+_ARCHIVE_EXTS = (".zip", ".rar", ".7z")
+_MAX_NESTED_DEPTH = 3
+
+
+def _is_archive_name(name: str) -> bool:
+    return name.lower().endswith(_ARCHIVE_EXTS)
+
+
+def expand_nested_archives(dest_dir: str, depth: int = _MAX_NESTED_DEPTH) -> List[str]:
+    """Extract archives found under dest_dir in place (recursively, up to depth).
+
+    Each inner archive X.zip is replaced by a folder X/ holding its contents.
+    Returns the relative paths of all files under dest_dir afterwards.
+    """
+    root = Path(dest_dir)
+    for _ in range(max(0, depth)):
+        inner = [p for p in root.rglob("*") if p.is_file() and _is_archive_name(p.name)]
+        if not inner:
+            break
+        for arc in inner:
+            target = arc.with_suffix("")
+            n = 1
+            while target.exists():
+                target = arc.parent / f"{arc.stem}_{n}"
+                n += 1
+            try:
+                _extract_archive_raw(str(arc), str(target))
+            except Exception:
+                # Corrupt/password-protected inner archive: leave it as-is.
+                shutil.rmtree(target, ignore_errors=True)
+                continue
+            try:
+                arc.unlink()
+            except Exception:
+                pass
+    return [
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file()
+    ]
+
+
+def extract_archive(archive_path: str, dest_dir: str) -> List[str]:
+    """Extract an archive, including archives nested inside it, into dest_dir.
+
+    Returns the extracted file paths relative to dest_dir.
+    """
+    direct = _extract_archive_raw(archive_path, dest_dir)
+    if not any(_is_archive_name(e) for e in direct):
+        return direct
+    return expand_nested_archives(dest_dir)
+
+
+# Cache of fully expanded nested archives, so enabling several paks from one
+# "Full Pack" extracts it once instead of once per file.
+_NESTED_CACHE: Dict[tuple, str] = {}
+_NESTED_CACHE_LOCK = threading.Lock()
+_NESTED_CACHE_MAX = 3
+
+
+def _cleanup_nested_cache() -> None:
+    for d in list(_NESTED_CACHE.values()):
+        shutil.rmtree(d, ignore_errors=True)
+    _NESTED_CACHE.clear()
+
+
+atexit.register(_cleanup_nested_cache)
+
+
+def _expanded_dir(archive_path: str) -> str:
+    st = os.stat(archive_path)
+    key = (os.path.abspath(archive_path), st.st_size, int(st.st_mtime))
+    with _NESTED_CACHE_LOCK:
+        cached = _NESTED_CACHE.get(key)
+        if cached and os.path.isdir(cached):
+            return cached
+        tmp = tempfile.mkdtemp(prefix="rivalnxt_nested_")
+        try:
+            extract_archive(archive_path, tmp)
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        while len(_NESTED_CACHE) >= _NESTED_CACHE_MAX:
+            old_key = next(iter(_NESTED_CACHE))
+            shutil.rmtree(_NESTED_CACHE.pop(old_key), ignore_errors=True)
+        _NESTED_CACHE[key] = tmp
+        return tmp
+
+
+def list_entries(archive_path: str) -> List[str]:
+    """List files in an archive; inner archives are listed by their contents."""
+    entries = _list_entries_raw(archive_path)
+    if not any(_is_archive_name(e) for e in entries):
+        return entries
+    root = Path(_expanded_dir(archive_path))
+    return [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()]
+
+
+def extract_member(archive_path: str, member_path: str, dest_path: str) -> None:
+    """Extract one file to dest_path, looking inside nested archives if needed."""
+    try:
+        _extract_member_raw(archive_path, member_path, dest_path)
+        return
+    except Exception as direct_error:
+        try:
+            entries = _list_entries_raw(archive_path)
+        except Exception:
+            raise direct_error
+        if not any(_is_archive_name(e) for e in entries):
+            raise
+    root = Path(_expanded_dir(archive_path))
+    want = member_path.replace("\\", "/").lower()
+    want_base = os.path.basename(want)
+    found: Optional[Path] = None
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix().lower()
+        if rel == want:
+            found = p
+            break
+        if found is None and p.name.lower() == want_base:
+            found = p
+    if found is None:
+        raise RuntimeError(f"member not found in archive (including nested archives): {member_path}")
+    Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(found, dest_path)
