@@ -53,12 +53,20 @@ def sync_mods(mod_ids: List[int], game: Optional[str] = None, rate_delay: float 
         desc_text = extract_description_text(filtered.get("description"))
         if desc_text:
             mod_info_payload["description"] = desc_text
-        upsert_api_cache(conn, mod_id, filtered)
         mod_info_status = int(data.get("mod_info_status", 0))
         files_status = int(data.get("files_status", 0))
         changelogs_status = int(data.get("changelogs_status", 0))
+        if mod_info_status != 200:
+            # Rate limit (429), outage, hidden/deleted mod: keep what we had
+            # instead of overwriting good metadata with an error body.
+            print(f"Skipped mod {mod_id}: Nexus returned {mod_info_status}; existing metadata kept")
+            if mod_info_status == 429:
+                time.sleep(5)
+            continue
+        upsert_api_cache(conn, mod_id, filtered)
         upsert_mod_info(conn, game, mod_id, mod_info_status, mod_info_payload)
-        replace_mod_files(conn, mod_id, filtered.get("files"))
+        if files_status == 200:
+            replace_mod_files(conn, mod_id, filtered.get("files"))
         # If the API didn't provide changelogs, try to synthesize them from the
         # files payload (many mods embed brief changelog text per file).
         changelogs_payload = filtered.get("changelogs") or {}

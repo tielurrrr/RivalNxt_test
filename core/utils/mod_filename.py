@@ -4,7 +4,54 @@ import re
 from pathlib import Path
 from typing import Optional, Tuple
 
-__all__ = ["parse_mod_filename", "parse_mod_filename_to_row"]
+__all__ = ["parse_mod_filename", "parse_mod_filename_to_row", "nexus_filename_candidates"]
+
+
+# A single version segment as Nexus writes it into filenames ("1", "0b", "v2", "12").
+# Four-digit-plus numbers are rejected: those are almost always part of the mod
+# NAME (skin names like "2099", years) rather than a version component.
+_VERSION_SEGMENT = re.compile(r"^[vV]?\d{1,3}[a-zA-Z]?$")
+_TIMESTAMP_TAIL = re.compile(r"^(.*?)-(\d{9,11})(?:[\s\-_]+(?:\(\d+\)|\d+))?$")
+
+
+def nexus_filename_candidates(filename: str) -> list[Tuple[str, int, str]]:
+    """Return every plausible (name, mod_id, version) split of a dash-style
+    Nexus filename (<name>-<mod_id>-<version>-<timestamp>), best guess first.
+
+    Names often contain "-<digits>-" themselves ("Emma-2099-Cleavage-738-1-...").
+    The old single regex took the FIRST number after the name, so that file was
+    read as mod 2099 (an unrelated mod) instead of 738. Here splits whose version
+    is made only of short numeric segments are preferred, and callers that can
+    reach the Nexus API should verify the candidates in order.
+    """
+    if not filename:
+        return []
+    base = Path(filename).stem
+    m = _TIMESTAMP_TAIL.match(base)
+    if not m:
+        return []
+    head = m.group(1)
+    tokens = head.split("-")
+    good: list[Tuple[str, int, str]] = []
+    weak: list[Tuple[str, int, str]] = []
+    # mod_id token index i must leave >=1 name token before it and >=1 version token after it
+    for i in range(1, len(tokens) - 1):
+        tok = tokens[i]
+        if not re.fullmatch(r"\d{1,7}", tok):
+            continue
+        name_raw = "-".join(tokens[:i])
+        version_tokens = tokens[i + 1:]
+        if not name_raw.strip() or not all(version_tokens):
+            continue
+        name = re.sub(r"\s+", " ", name_raw.replace("_", " ").strip())
+        cand = (name, int(tok), ".".join(version_tokens))
+        if all(_VERSION_SEGMENT.match(v) for v in version_tokens):
+            good.append(cand)
+        else:
+            weak.append(cand)
+    # Among "good" splits the leftmost keeps the longest version, which matches
+    # Nexus' habit of writing "1.0.2" as "1-0-2".
+    return good + weak
 
 
 def parse_mod_filename(filename: str) -> Tuple[str, Optional[int], str]:
@@ -22,7 +69,13 @@ def parse_mod_filename(filename: str) -> Tuple[str, Optional[int], str]:
         
     p = Path(filename)
     base = p.stem
-    
+
+    # 0. Dash-style Nexus names: pick the most plausible split (see
+    #    nexus_filename_candidates for why the plain regex below gets it wrong).
+    candidates = nexus_filename_candidates(filename)
+    if candidates:
+        return candidates[0]
+
     # 1. Check for official Nexus naming convention (dash-separated)
     # Pattern: <Name>-<ModID>-<Version>-<Timestamp>[optional suffix]
     #

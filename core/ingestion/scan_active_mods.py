@@ -88,7 +88,9 @@ def main(argv: List[str] | None = None) -> int:
     mods_root = game_root / RELATIVE_MODS_PATH
     conn = get_connection(args.db_path)
     init_schema(conn)
-    active_paks = set(discover_paks(mods_root))
+    # Windows filenames are case-insensitive, and archives often differ in case
+    # from what ends up in ~mods ("Foo_P.pak" vs "foo_p.pak"). Match lowercased.
+    active_paks = {name.lower() for name in discover_paks(mods_root)}
     cur = conn.cursor()
     updated = 0
     rows = cur.execute(
@@ -137,7 +139,7 @@ def main(argv: List[str] | None = None) -> int:
         for p in contents_list:
             base = os.path.basename(p)
             base_lower = base.lower()
-            if base_lower in seen_bases or base not in remaining:
+            if base_lower in seen_bases or base_lower not in remaining:
                 continue
             seen_bases.add(base_lower)
             # Use previously active variant path if it exists in contents_list
@@ -146,12 +148,16 @@ def main(argv: List[str] | None = None) -> int:
                 subset.append(preferred)
             else:
                 subset.append(p)
-            remaining.discard(base)
+            remaining.discard(base_lower)
         prev_list = info["prev_active"]
         if prev_list != subset:
             update_local_download_active_paks(conn, info["id"], subset, now_iso=now_iso)
             updated += 1
     print(f"Active scan: discovered {len(active_paks)} active pak(s); updated {updated} row(s).")
+    if remaining:
+        # These are in ~mods but no download in the library contains them
+        # (copied in by hand, renamed, or from another manager).
+        print(f"Active scan: {len(remaining)} pak(s) in ~mods not linked to any download: " + ", ".join(sorted(remaining)[:50]))
     return 0
 
 if __name__ == "__main__":

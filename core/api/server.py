@@ -1240,6 +1240,11 @@ def _task_sync_nexus() -> int:
 	conn = get_connection()
 	try:
 		init_schema(conn)
+		try:
+			from core.utils.mod_id_repair import repair_misparsed_mod_ids
+			repair_misparsed_mod_ids(conn, get_api_key(), DEFAULT_GAME)
+		except Exception as exc:
+			print(f"Mod ID repair skipped: {exc}")
 		mod_ids = list(iter_mod_ids_from_db(conn))
 	finally:
 		try:
@@ -2241,6 +2246,10 @@ def _ingest_resolved_download(
 			
 			if norm_res["backendModId"] is not None:
 				mod_id = norm_res["backendModId"]
+			elif norm_res["needsManualModId"]:
+				# Nexus was reachable and none of the filename's numbers own this
+				# file: drop the guess rather than attach it to an unrelated mod.
+				mod_id = None
 				
 			# Capture MD5 if it was computed (for non-conforming files)
 			# Fall back to the hash computed for dedup above, so the row always
@@ -5954,12 +5963,8 @@ def _lookup_mod_id_by_name(conn, name: Optional[str]) -> Optional[int]:
 	).fetchone()
 	if row and row[0]:
 		return int(row[0])
-	row = cur.execute(
-		"SELECT mod_id FROM mods WHERE name LIKE ? COLLATE NOCASE ORDER BY LENGTH(name) ASC LIMIT 1",
-		(f"%{name.strip()}%",),
-	).fetchone()
-	if row and row[0]:
-		return int(row[0])
+	# No substring fallback: "%Venom%" picked the shortest mod whose name merely
+	# CONTAINED the text, attaching files to unrelated mods.
 	return None
 
 
@@ -6014,8 +6019,8 @@ def _sync_mod_metadata(
 					resolved_mod_id = parsed_mod_id
 			if resolved_mod_id is None:
 				resolved_mod_id = _lookup_mod_id_by_name(conn, mod_name)
-			if resolved_mod_id is None and mod_name:
-				resolved_mod_id = _search_mod_id_remote(mod_name, key, DEFAULT_GAME)
+			# Remote name search removed: Nexus' v1 API has no mods.json?terms=
+			# search, and blindly taking the first result mislabelled mods.
 		if resolved_mod_id is None:
 			result["metadata_warning"] = "Unable to resolve Nexus mod ID from name"
 			return result
@@ -6035,10 +6040,14 @@ def _sync_mod_metadata(
 		desc_text = extract_description_text(filtered.get("description"))
 		if desc_text:
 			mod_info_payload["description"] = desc_text
-		upsert_api_cache(conn, resolved_mod_id, filtered)
 		mod_info_status = int(payload.get("mod_info_status", 0))
+		if mod_info_status != 200:
+			result["metadata_warning"] = f"Nexus returned {mod_info_status} for mod {resolved_mod_id}; kept existing metadata"
+			return result
+		upsert_api_cache(conn, resolved_mod_id, filtered)
 		upsert_mod_info(conn, DEFAULT_GAME, resolved_mod_id, mod_info_status, mod_info_payload)
-		replace_mod_files(conn, resolved_mod_id, filtered.get("files"))
+		if int(payload.get("files_status", 0)) == 200:
+			replace_mod_files(conn, resolved_mod_id, filtered.get("files"))
 		changelogs_payload = filtered.get("changelogs") or {}
 		if not changelogs_payload or (
 			isinstance(changelogs_payload, dict) and not changelogs_payload.get("changelogs")

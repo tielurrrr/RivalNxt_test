@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-from core.utils.mod_filename import parse_mod_filename
+from core.utils.mod_filename import parse_mod_filename, nexus_filename_candidates
 from core.nexus.nexus_api import get_mod_files, get_mod_by_md5
 import hashlib
 
@@ -55,102 +55,161 @@ def normalize_mod_filename(
     ext = path.suffix.lstrip('.')
     file_size = path.stat().st_size
     
-    # 1. Try parsing the existing filename
+    # 1. Collect candidate mod IDs, most trustworthy first:
+    #    an explicitly known ID, a user override, then every plausible split of
+    #    the filename. A filename can hold several numbers (skin names like
+    #    "2099"), so the first parse alone is not trusted when the API can check.
     name, parsed_mod_id, version = parse_mod_filename(path.name)
-    candidate_mod_id = parsed_mod_id or known_mod_id
+    candidates: list[int] = []
+    versions: dict[int, str] = {}
+    names: dict[int, str] = {}
 
-    # 2. If parsing failed, check the mod_id_overrides table
-    if candidate_mod_id is None:
+    def _add(mid, nm=None, ver=None):
+        if mid is None:
+            return
+        try:
+            mid = int(mid)
+        except (TypeError, ValueError):
+            return
+        if mid not in candidates:
+            candidates.append(mid)
+            if nm:
+                names[mid] = nm
+            if ver:
+                versions[mid] = ver
+
+    _add(known_mod_id)
+    try:
         cur = db_conn.cursor()
         override_row = cur.execute(
             "SELECT nexus_mod_id FROM mod_id_overrides WHERE local_path = ?",
             (path.name,)
         ).fetchone()
         if override_row:
-            candidate_mod_id = override_row[0]
+            _add(override_row[0])
+    except Exception:
+        pass
+    for c_name, c_id, c_ver in nexus_filename_candidates(path.name):
+        _add(c_id, c_name, c_ver)
+    _add(parsed_mod_id, name, version)
 
     computed_md5: Optional[str] = None
-    md5_matched_file = None
-    # 2.5 If still None, let's try the MD5 lookup on Nexus!
-    if candidate_mod_id is None and api_key:
+
+    def _md5() -> str:
+        nonlocal computed_md5
+        if computed_md5 is None:
+            # Stream in 1 MiB chunks so multi-GB archives don't load into RAM.
+            digest = hashlib.md5()
+            with open(path, 'rb') as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            computed_md5 = digest.hexdigest()
+        return computed_md5
+
+    def _verified(mod_id: int, md5_file: Optional[dict] = None):
+        """Return the matching Nexus file entry if this archive belongs to mod_id.
+        Returns (entry|None, api_ok) where api_ok says the API answered."""
+        status, response = get_mod_files(api_key, game_domain, mod_id)
+        if status != 200 or not isinstance(response, dict) or "files" not in response:
+            return None, status in (200, 404)
+        for f in response["files"] or []:
+            if md5_file and str(md5_file.get("file_id")) == str(f.get("file_id")):
+                return f, True
+            api_file_name = str(f.get("file_name") or "")
+            if api_file_name and api_file_name.lower() == path.name.lower():
+                return f, True
+            # Exact byte size is only a supporting signal: accept it only when
+            # the mod ID came straight out of this file's own name.
+            if f.get("size_in_bytes") == file_size and mod_id in names:
+                return f, True
+        return None, True
+
+    def _finish(mod_id: int, f: dict) -> Dict[str, Any]:
+        uploaded_ts = f.get("uploaded_timestamp", 0)
+        api_version = f.get("version") or versions.get(mod_id) or version
+        canonical_name = build_canonical_filename(
+            mod_name=names.get(mod_id) or f.get("name") or name or "mod",
+            mod_id=mod_id,
+            version=api_version,
+            uploaded_timestamp=uploaded_ts,
+            ext=ext
+        )
+        canonical_path = path.parent / canonical_name
+        renamed = False
+        if path.name != canonical_name:
+            try:
+                if not canonical_path.exists():
+                    os.rename(path, canonical_path)
+                    renamed = True
+                else:
+                    canonical_path = path
+            except Exception:
+                canonical_path = path
+        else:
+            canonical_path = path
+        return {
+            "backendModId": mod_id,
+            "renamed": renamed,
+            "canonical_path": canonical_path,
+            "needsManualModId": False,
+            "version": api_version,
+            "file_md5": computed_md5
+        }
+
+    api_answered = False
+    if api_key:
+        # 2. Verify candidates from the name / overrides against Nexus.
+        for mid in candidates[:4]:  # cap API calls per file
+            try:
+                f, ok = _verified(mid)
+            except Exception:
+                f, ok = None, False
+            api_answered = api_answered or ok
+            if f is not None:
+                return _finish(mid, f)
+
+        # 3. Nothing verified: ask Nexus which mod owns this exact file (MD5).
         try:
-            # Stream in 1 MiB chunks. `hashlib.md5(f.read())` loaded the entire
-            # archive into memory first, which is an OOM risk on multi-GB mods --
-            # and this runs on the ingest hot path.
-            _digest = hashlib.md5()
-            with open(path, 'rb') as f:
-                for _chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    _digest.update(_chunk)
-            file_hash = _digest.hexdigest()
-            computed_md5 = file_hash
-            status, md5_response = get_mod_by_md5(api_key, game_domain, file_hash)
-            if status == 200 and isinstance(md5_response, list) and len(md5_response) > 0:
-                # md5 response is an array of match objects
-                first_match = md5_response[0]
-                if "mod" in first_match and "mod_id" in first_match["mod"]:
-                    candidate_mod_id = first_match["mod"]["mod_id"]
-                    # Optionally extract file info to skip verifying again
-                    if "file_details" in first_match:
-                        md5_matched_file = first_match["file_details"]
+            status, md5_response = get_mod_by_md5(api_key, game_domain, _md5())
+            if status in (200, 404):
+                api_answered = True
+            if status == 200 and isinstance(md5_response, list):
+                for match in md5_response:
+                    mod = match.get("mod") if isinstance(match, dict) else None
+                    if not isinstance(mod, dict) or mod.get("mod_id") is None:
+                        continue
+                    mid = int(mod["mod_id"])
+                    file_details = match.get("file_details") or {}
+                    if file_details:
+                        return _finish(mid, file_details)
+                    f, _ = _verified(mid)
+                    if f is not None:
+                        return _finish(mid, f)
         except Exception:
             pass
 
-    # 3. If we have a candidate, verify with Nexus API
-    if candidate_mod_id is not None and api_key:
-        # If we got md5_matched_file, we don't necessarily need to fetch all files to verify,
-        # but fetching ensures we have the full array if we need it. To keep it simple, we just fetch normally.
-        status, response = get_mod_files(api_key, game_domain, candidate_mod_id)
-        if status == 200 and "files" in response:
-            for f in response["files"]:
-                api_file_name = f.get("file_name", "")
-                api_size = f.get("size_in_bytes")
-                
-                # Match if filenames match (case-insensitive) OR sizes match OR it was our exact MD5 match
-                is_md5_match = md5_matched_file and str(md5_matched_file.get("file_id")) == str(f.get("file_id"))
-                if api_file_name.lower() == path.name.lower() or api_size == file_size or is_md5_match:
-                    uploaded_ts = f.get("uploaded_timestamp", 0)
-                    api_version = f.get("version", version)
-                    
-                    canonical_name = build_canonical_filename(
-                        mod_name=name or f.get("name", "mod"),
-                        mod_id=candidate_mod_id,
-                        version=api_version,
-                        uploaded_timestamp=uploaded_ts,
-                        ext=ext
-                    )
-                    
-                    canonical_path = path.parent / canonical_name
-                    renamed = False
-                    
-                    if path.name != canonical_name:
-                        try:
-                            # Avoid replacing if canonical already exists (shouldn't happen typically)
-                            if not canonical_path.exists():
-                                os.rename(path, canonical_path)
-                                renamed = True
-                            else:
-                                canonical_path = path # fallback
-                        except Exception:
-                            canonical_path = path
-                    else:
-                        canonical_path = path
-                        
-                    return {
-                        "backendModId": candidate_mod_id,
-                        "renamed": renamed,
-                        "canonical_path": canonical_path,
-                        "needsManualModId": False,
-                        "version": api_version,
-                        "file_md5": computed_md5
-                    }
-                    
-    # 4. Failed to verify via API, or no API key, or file not found in API response
-    # If we have a candidate_mod_id, we can still assume it's valid to prevent showing 'Assign Mod ID' when we already know it.
+    # 4. Could not verify.
+    #    - Nexus answered but none of the guesses own this file: don't attach it
+    #      to a random mod (that is what produced mismatched names/images);
+    #      leave it for manual assignment unless the ID was explicitly known.
+    #    - No API key / Nexus unreachable: keep the best guess as before.
+    # known_mod_id is only "explicit" when it did NOT just come from parsing this
+    # same filename (callers often pass the filename guess back in as known).
+    filename_ids = {c[1] for c in nexus_filename_candidates(path.name)}
+    if parsed_mod_id is not None:
+        filename_ids.add(parsed_mod_id)
+    explicit = None
+    if known_mod_id is not None and int(known_mod_id) not in filename_ids:
+        explicit = int(known_mod_id)
+    if api_key and api_answered:
+        best = explicit
+    else:
+        best = explicit if explicit is not None else (candidates[0] if candidates else None)
     return {
-        "backendModId": candidate_mod_id,
+        "backendModId": best,
         "renamed": False,
         "canonical_path": path,
-        "needsManualModId": candidate_mod_id is None,
-        "version": version,
+        "needsManualModId": best is None,
+        "version": versions.get(best, version) if best is not None else version,
         "file_md5": computed_md5
     }
