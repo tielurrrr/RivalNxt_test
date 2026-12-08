@@ -410,7 +410,7 @@ def test_rebuild_conflicts_flag_is_honoured(activation_env, monkeypatch):
     monkeypatch.setattr(
         server,
         "_safe_rebuild_conflicts",
-        lambda conn, *, active_only, purpose, raise_on_error=False: calls.append(purpose),
+        lambda conn, *, active_only, purpose, raise_on_error=False, **_kw: calls.append(purpose),
     )
 
     server.set_active_paks(1, {"active_paks": ["fresh.pak"], "rebuild_conflicts": False})

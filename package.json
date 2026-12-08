@@ -1,6 +1,6 @@
 {
   "name": "rivalnxt",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "private": true,
   "dependencies": {
     "@bbob/preset": "^4.3.1",

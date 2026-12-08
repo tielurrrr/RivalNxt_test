@@ -291,6 +291,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
     )
     cur.execute("CREATE INDEX IF NOT EXISTS idx_participants_active_asset_path ON asset_conflict_participants_active(asset_path);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_participants_active_mod_id ON asset_conflict_participants_active(mod_id);")
+    # Input signature of the last conflict rebuild per snapshot, so a rebuild
+    # whose inputs have not changed can be skipped (see rebuild_conflicts).
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conflict_rebuild_state (
+            snapshot   TEXT PRIMARY KEY,
+            signature  TEXT NOT NULL,
+            rebuilt_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS asset_tags (
@@ -700,47 +711,27 @@ def _init_views(conn: sqlite3.Connection) -> None:
     cur.execute(
         """
         CREATE VIEW IF NOT EXISTS v_asset_conflicts_all AS
-        WITH base AS (
-            SELECT
-                pa.asset_path,
-                pa.pak_name,
-                mp.mod_id,
-                mp.source_zip,
-                mp.local_download_id,
-                CASE
-                    WHEN mp.mod_id IS NOT NULL THEN CAST(mp.mod_id AS TEXT)
-                    WHEN mp.local_download_id IS NOT NULL THEN 'local:' || CAST(mp.local_download_id AS TEXT)
-                    WHEN mp.source_zip IS NOT NULL THEN 'zip:' || LOWER(mp.source_zip)
-                    ELSE 'pak:' || LOWER(pa.pak_name)
-                END AS provider_key
-            FROM pak_assets pa
-            JOIN mod_paks mp ON mp.pak_name = pa.pak_name
-        ),
-        agg AS (
-            SELECT
-                asset_path,
-                COUNT(DISTINCT provider_key) AS mod_count,
-                COUNT(DISTINCT pak_name) AS pak_count,
-                json_group_array(
-                    DISTINCT json_object(
-                        'pak_name', pak_name,
-                        'source_zip', source_zip,
-                        'mod_id', mod_id,
-                        'local_download_id', local_download_id
-                    )
-                ) AS conflict_paks_json
-            FROM base
-            GROUP BY asset_path
-            HAVING mod_count > 1
-        )
+        -- Fast read from the pre-built tables (populated by rebuild_conflicts),
+        -- same as v_asset_conflicts_active. This used to recompute every
+        -- conflict from pak_assets JOIN mod_paks on each request (~0.3 s at a
+        -- few hundred mods), and the UI requests it whenever the mod list changes.
         SELECT
-            agg.asset_path,
-            agg.mod_count,
-            agg.pak_count,
-            agg.conflict_paks_json,
+            ac.asset_path,
+            ac.distinct_mods  AS mod_count,
+            ac.distinct_paks  AS pak_count,
+            (
+                SELECT json_group_array(json_object(
+                    'pak_name',        acp.pak_name,
+                    'source_zip',      acp.source_zip,
+                    'mod_id',          acp.mod_id,
+                    'local_download_id', mp.local_download_id
+                ))
+                FROM   asset_conflict_participants acp
+                LEFT JOIN mod_paks mp ON mp.pak_name = acp.pak_name
+                WHERE  acp.asset_path = ac.asset_path
+            ) AS conflict_paks_json,
             ac.detected_at
-        FROM agg
-        LEFT JOIN asset_conflicts ac ON ac.asset_path = agg.asset_path;
+        FROM asset_conflicts ac;
         """
     )
     # Active conflicts view (join active paks) with JSON listing
@@ -774,47 +765,40 @@ def _init_views(conn: sqlite3.Connection) -> None:
     cur.execute(
         """
         CREATE VIEW IF NOT EXISTS v_local_downloads_with_tags AS
-        WITH candidates AS (
+        -- Performance: the previous version joined on LOWER(pak_name) inside a
+        -- correlated subquery evaluated once per download, re-scanning every
+        -- pak's tags for every row (~0.6 s per downloads-list load at ~500
+        -- downloads, growing with library size). Candidate keys (with the
+        -- .pak <-> .utoc alternates) are now built once, joined once, and
+        -- aggregated once with GROUP BY. Output is identical.
+        WITH pt AS (
+            SELECT LOWER(pak_name) AS lname, tags_json FROM pak_tags_json
+        ), candidates AS (
             SELECT l.id AS download_id, LOWER(TRIM(value)) AS pak_name
             FROM local_downloads l, json_each(l.contents)
             UNION
             SELECT mp.local_download_id AS download_id, LOWER(mp.pak_name) AS pak_name
             FROM mod_paks mp
             WHERE mp.local_download_id IS NOT NULL
+        ), keys AS (
+            SELECT download_id, pak_name AS k FROM candidates
+            UNION
+            SELECT download_id, SUBSTR(pak_name, 1, LENGTH(pak_name) - 4) || '.utoc'
+            FROM candidates WHERE pak_name LIKE '%.pak'
+            UNION
+            SELECT download_id, SUBSTR(pak_name, 1, LENGTH(pak_name) - 5) || '.pak'
+            FROM candidates WHERE pak_name LIKE '%.utoc'
         ), tags_raw AS (
-            -- Exact match on pak_name
-            SELECT c.download_id, pt.tags_json
-            FROM candidates c
-            JOIN pak_tags_json pt ON LOWER(pt.pak_name) = c.pak_name
-            UNION
-            -- Alternate extension: .pak -> .utoc
-            SELECT c.download_id, pt.tags_json
-            FROM candidates c
-            JOIN pak_tags_json pt
-              ON LOWER(pt.pak_name) = (SUBSTR(c.pak_name, 1, LENGTH(c.pak_name) - 4) || '.utoc')
-            WHERE c.pak_name LIKE '%.pak'
-            UNION
-            -- Alternate extension: .utoc -> .pak
-            SELECT c.download_id, pt.tags_json
-            FROM candidates c
-            JOIN pak_tags_json pt
-              ON LOWER(pt.pak_name) = (SUBSTR(c.pak_name, 1, LENGTH(c.pak_name) - 5) || '.pak')
-            WHERE c.pak_name LIKE '%.utoc'
-        ), expanded AS (
-            SELECT download_id, value AS tag_str
-            FROM tags_raw, json_each(tags_raw.tags_json)
+            SELECT DISTINCT keys.download_id, pt.tags_json
+            FROM keys JOIN pt ON pt.lname = keys.k
+        ), agg AS (
+            SELECT tags_raw.download_id, json_group_array(je.value) AS tags_json
+            FROM tags_raw, json_each(tags_raw.tags_json) je
+            GROUP BY tags_raw.download_id
         )
-        SELECT
-            l.id   AS download_id,
-            l.name AS download_name,
-            l.path AS local_path,
-            (
-                SELECT CASE WHEN EXISTS (SELECT 1 FROM expanded e WHERE e.download_id = l.id)
-                            THEN (SELECT json_group_array(tag_str)
-                                  FROM expanded e2 WHERE e2.download_id = l.id)
-                            ELSE NULL END
-            ) AS tags_json
-        FROM local_downloads l;
+        SELECT l.id AS download_id, l.name AS download_name, l.path AS local_path, agg.tags_json
+        FROM local_downloads l
+        LEFT JOIN agg ON agg.download_id = l.id;
         """
     )
     cur.execute(
@@ -1770,7 +1754,45 @@ def upsert_pak_assets_json(
     )
     conn.commit()
 
-def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = None) -> dict:
+def _conflict_input_signature(conn: sqlite3.Connection, *, active: bool) -> str:
+    """Cheap fingerprint of everything a conflict snapshot is computed from.
+
+    - pak_assets: row count + max rowid. Re-ingesting a pak deletes and
+      re-inserts its rows, which always raises max(rowid); a removal lowers the
+      count. Hashing ~200k asset rows would cost more than it saves.
+    - mod_paks: hashed in full (one row per pak, small), since a changed mod_id,
+      download id or source zip changes which "mod" provides an asset.
+    - active snapshot only: every download's active_paks list.
+    """
+    import hashlib
+
+    cur = conn.cursor()
+    pa_count, pa_max = cur.execute(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM pak_assets"
+    ).fetchone()
+    h = hashlib.sha1()
+    for row in cur.execute(
+        "SELECT pak_name, mod_id, local_download_id, source_zip FROM mod_paks ORDER BY pak_name"
+    ):
+        h.update(repr(row).encode("utf-8", "replace"))
+    parts = [f"pa={pa_count}:{pa_max}", f"mp={h.hexdigest()}"]
+    if active:
+        ha = hashlib.sha1()
+        for (dl_id, ap) in cur.execute(
+            "SELECT id, COALESCE(active_paks, '') FROM local_downloads ORDER BY id"
+        ):
+            ha.update(f"{dl_id}:{ap}\x00".encode("utf-8", "replace"))
+        parts.append(f"ap={ha.hexdigest()}")
+    return "|".join(parts)
+
+
+def rebuild_conflicts(
+    conn: sqlite3.Connection,
+    *,
+    active_only: bool | None = None,
+    force: bool = False,
+    asset_scope: Optional[Iterable[str]] = None,
+) -> dict:
     """Rebuild materialized conflict tables.
 
     ``active_only`` controls which snapshot(s) to rebuild:
@@ -1778,15 +1800,61 @@ def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = No
     - truthy values refresh only the active snapshot.
     - falsy values refresh only the all snapshot.
     Returns a mapping of table name to row counts.
+
+    A snapshot whose inputs are unchanged since its last rebuild is skipped
+    (its current row count is still reported); ``force=True`` always rebuilds.
+
+    ``asset_scope``: when the caller knows exactly which asset paths could have
+    changed (the assets of the paks it just toggled/deleted), only those rows
+    are recomputed. A conflict for an asset depends only on the providers of
+    that same asset path, so this gives the same result as a full rebuild for
+    a few hundred rows instead of the whole library. An empty scope means
+    "nothing to do".
     """
 
     cur = conn.cursor()
     results: dict[str, int] = {}
+    scoped = asset_scope is not None
+    if scoped:
+        scope_list = sorted({a for a in asset_scope if a})  # type: ignore[union-attr]
+        cur.execute("DROP TABLE IF EXISTS temp._conflict_scope;")
+        cur.execute("CREATE TEMP TABLE _conflict_scope(asset_path TEXT PRIMARY KEY);")
+        if scope_list:
+            cur.executemany(
+                "INSERT OR IGNORE INTO _conflict_scope(asset_path) VALUES (?)",
+                ((a,) for a in scope_list),
+            )
+    scope_join = "JOIN _conflict_scope sc ON sc.asset_path = pa.asset_path" if scoped else ""
+    scope_where = "WHERE asset_path IN (SELECT asset_path FROM _conflict_scope)" if scoped else ""
+    scope_and = "AND asset_path IN (SELECT asset_path FROM _conflict_scope)" if scoped else ""
+    scope_where_g = "WHERE g.asset_path IN (SELECT asset_path FROM _conflict_scope)" if scoped else ""
 
     def _rebuild(*, active: bool) -> None:
         suffix = "_active" if active else ""
         conflicts_tbl = f"asset_conflicts{suffix}"
         participants_tbl = f"asset_conflict_participants{suffix}"
+        snapshot = "active" if active else "all"
+
+        # Skip when nothing this snapshot depends on changed since the last
+        # rebuild. The UI asks for a full rebuild after every toggle/delete, on
+        # top of the rebuild the endpoint itself already did; at a few hundred
+        # mods each redundant rebuild costs about a second.
+        signature: Optional[str] = None
+        try:
+            signature = _conflict_input_signature(conn, active=active)
+            if not force and not scoped:
+                row = cur.execute(
+                    "SELECT signature FROM conflict_rebuild_state WHERE snapshot = ?",
+                    (snapshot,),
+                ).fetchone()
+                if row and row[0] == signature:
+                    results[conflicts_tbl] = cur.execute(
+                        f"SELECT COUNT(*) FROM {conflicts_tbl}"
+                    ).fetchone()[0]
+                    return
+        except sqlite3.OperationalError:
+            # State table missing (very old schema): just rebuild.
+            signature = None
         active_cte = ""
         active_join = ""
         if active:
@@ -1852,7 +1920,8 @@ def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = No
                 CREATE TEMP TABLE _prev_detected AS
                 SELECT asset_path, detected_at
                 FROM {conflicts_tbl}
-                WHERE detected_at IS NOT NULL;
+                WHERE detected_at IS NOT NULL
+                {scope_and};
                 """
             )
             cur.execute(
@@ -1867,8 +1936,8 @@ def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = No
             except Exception:
                 pass
 
-        cur.execute(f"DELETE FROM {conflicts_tbl};")
-        cur.execute(f"DELETE FROM {participants_tbl};")
+        cur.execute(f"DELETE FROM {conflicts_tbl} {scope_where};")
+        cur.execute(f"DELETE FROM {participants_tbl} {scope_where};")
 
         # A returning conflict keeps its original first-detected time; a newly
         # detected one gets now(). COALESCE over the LEFT JOIN does both.
@@ -1897,6 +1966,7 @@ def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = No
                 FROM pak_assets pa
                 JOIN mod_paks mp ON mp.pak_name = pa.pak_name
                 {active_join}
+                {scope_join}
             ),
             grouped AS (
                 SELECT asset_path,
@@ -1945,16 +2015,27 @@ def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = No
                 FROM pak_assets pa
                 JOIN mod_paks mp ON mp.pak_name = pa.pak_name
                 {active_join}
+                {scope_join}
             )
             INSERT INTO {participants_tbl}(asset_path, pak_name, mod_id, source_zip)
             SELECT g.asset_path, b.pak_name, b.mod_id, b.source_zip
             FROM {conflicts_tbl} g
-            JOIN base b ON b.asset_path = g.asset_path;
+            JOIN base b ON b.asset_path = g.asset_path
+            {scope_where_g};
         """
         cur.execute(part_sql)
 
         count_conflicts = cur.execute(f"SELECT COUNT(*) FROM {conflicts_tbl}").fetchone()[0]
         results[conflicts_tbl] = count_conflicts
+        if signature is not None:
+            try:
+                cur.execute(
+                    "INSERT OR REPLACE INTO conflict_rebuild_state(snapshot, signature, rebuilt_at) "
+                    "VALUES(?, ?, datetime('now'))",
+                    (snapshot, signature),
+                )
+            except sqlite3.OperationalError:
+                pass
 
     # One transaction for the whole rebuild. Every DELETE and its repopulating
     # INSERT must land together, or concurrent readers on other connections see a
@@ -1984,8 +2065,63 @@ def rebuild_conflicts(conn: sqlite3.Connection, *, active_only: bool | None = No
         except Exception:
             pass
         raise
+    finally:
+        if scoped:
+            try:
+                cur.execute("DROP TABLE IF EXISTS temp._conflict_scope;")
+            except Exception:
+                pass
 
     return results
+
+
+def conflict_scope_for_downloads(conn: sqlite3.Connection, download_ids: Iterable[int]) -> Optional[List[str]]:
+    """Asset paths provided by the given downloads' paks (for a scoped rebuild).
+
+    Matches paks linked by local_download_id plus anything named in the
+    downloads' contents / active_paks (by basename, any of .pak/.utoc/.ucas,
+    case-insensitive). Returns None when nothing could be matched, so callers
+    fall back to a full rebuild instead of trusting an empty scope.
+    """
+    ids = sorted({int(i) for i in download_ids})
+    if not ids:
+        return None
+    cur = conn.cursor()
+    ph = ",".join("?" for _ in ids)
+    names: Set[str] = set()
+    for contents_json, active_json in cur.execute(
+        f"SELECT contents, active_paks FROM local_downloads WHERE id IN ({ph})", ids
+    ).fetchall():
+        for raw in (contents_json, active_json):
+            try:
+                arr = json.loads(raw) if raw else []
+            except Exception:
+                arr = []
+            for item in arr if isinstance(arr, list) else []:
+                if not isinstance(item, str):
+                    continue
+                base = item.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+                stem, dot, ext = base.rpartition(".")
+                if dot and ext in ("pak", "utoc", "ucas"):
+                    names.update({f"{stem}.pak", f"{stem}.utoc", f"{stem}.ucas"})
+                elif base:
+                    names.add(base)
+    paks: Set[str] = set()
+    for pak_name, dl_id in cur.execute("SELECT pak_name, local_download_id FROM mod_paks").fetchall():
+        if (dl_id is not None and int(dl_id) in ids) or (pak_name and pak_name.lower() in names):
+            paks.add(pak_name)
+    if not paks:
+        return None
+    pak_list = sorted(paks)
+    assets: Set[str] = set()
+    for i in range(0, len(pak_list), 500):
+        chunk = pak_list[i:i + 500]
+        cph = ",".join("?" for _ in chunk)
+        for (asset_path,) in cur.execute(
+            f"SELECT asset_path FROM pak_assets WHERE pak_name IN ({cph})", chunk
+        ):
+            assets.add(asset_path)
+    return sorted(assets)
 
 
 # ============================================================================

@@ -101,7 +101,7 @@ from field_prefs import filter_aggregate_payload, load_prefs
 # Global cache for Nexus preferences
 _NEXUS_PREFS_CACHE = None
 
-app = FastAPI(title="Mod Manager Backend", version="0.8.1")
+app = FastAPI(title="Mod Manager Backend", version="0.8.2")
 
 # Register character API routes
 from core.api.characters import router as characters_router
@@ -355,10 +355,16 @@ def _safe_rebuild_conflicts(
 	active_only: Optional[bool],
 	purpose: str,
 	raise_on_error: bool = False,
+	force: bool = False,
+	asset_scope: Optional[List[str]] = None,
 ) -> Optional[Dict[str, int]]:
-	"""Rebuild conflict tables, logging failures with context and optional re-raise."""
+	"""Rebuild conflict tables, logging failures with context and optional re-raise.
+
+	Unchanged snapshots are skipped unless ``force`` is set (Settings task).
+	``asset_scope`` limits the rebuild to those asset paths (see rebuild_conflicts).
+	"""
 	try:
-		return rebuild_conflicts(conn, active_only=active_only)
+		return rebuild_conflicts(conn, active_only=active_only, force=force, asset_scope=asset_scope)
 	except Exception:
 		logger.exception(
 			"Failed to rebuild conflict tables during %s (active_only=%s)",
@@ -1278,6 +1284,7 @@ def _task_rebuild_conflicts() -> int:
 			active_only=None,
 			purpose="cli_rebuild_conflicts",
 			raise_on_error=True,
+			force=True,
 		) or {}
 	finally:
 		try:
@@ -4742,10 +4749,12 @@ def refresh_conflicts() -> Dict[str, Any]:
 	
 	Gracefully handles empty/new databases by ensuring schema is ready first.
 	"""
+	# get_db() already guarantees the schema once per process. Calling
+	# init_schema() here (the UI hits this endpoint after every toggle/delete)
+	# dropped and recreated views each time: a schema write that takes the
+	# database write lock and invalidates every other connection's statements.
 	conn = get_db()
 	try:
-		init_schema(conn)
-		
 		# Check if we have any pak_assets data to work with
 		cursor = conn.cursor()
 		pak_count = cursor.execute("SELECT COUNT(*) FROM pak_assets").fetchone()[0]
@@ -5602,7 +5611,6 @@ def list_downloads() -> List[Dict[str, Any]]:
 		LEFT JOIN local_mod_metadata lmm ON lmm.mod_key = COALESCE('mod:' || l.mod_id, 'local:' || l.id)
 		LEFT JOIN custom_authors ca ON ca.id = lmm.custom_author_id
 		LEFT JOIN v_local_downloads_with_tags v ON v.download_id = l.id
-		LEFT JOIN v_mods_with_latest_by_version overall_latest ON overall_latest.mod_id = l.mod_id
 		LEFT JOIN (
 			SELECT mod_id, file_id, version, uploaded_at, name, version_key,
 			       ROW_NUMBER() OVER (PARTITION BY mod_id, REPLACE(REPLACE(REPLACE(LOWER(name), ' ', ''), '-', ''), '_', '') ORDER BY uploaded_at DESC, file_id DESC) as rn
@@ -5618,6 +5626,17 @@ def list_downloads() -> List[Dict[str, Any]]:
 	
 	actual_active_filenames = _get_actually_active_filenames(logger)
 	db_updates = []
+
+	# One query for all custom tags instead of one query per download.
+	custom_tags_by_mod: Dict[int, List[str]] = {}
+	try:
+		for ct_mod_id, ct_tag in cur.execute(
+			"SELECT mod_id, tag FROM mod_custom_tags ORDER BY added_at ASC"
+		).fetchall():
+			if ct_tag:
+				custom_tags_by_mod.setdefault(ct_mod_id, []).append(ct_tag)
+	except Exception:
+		pass
 	
 	out: List[Dict[str, Any]] = []
 	for (
@@ -5719,16 +5738,8 @@ def list_downloads() -> List[Dict[str, Any]]:
 			needs_update = latest_version.strip() != (version or "").strip()
 
 		# Fetch custom tags for this mod (keyed by Nexus mod_id or synthetic negative download id)
-		custom_tag_names: list[str] = []
-		try:
-			effective_mod_id = mod_id if mod_id is not None else -dl_id
-			ct_rows = cur.execute(
-				"SELECT tag FROM mod_custom_tags WHERE mod_id = ? ORDER BY added_at ASC",
-				(effective_mod_id,),
-			).fetchall()
-			custom_tag_names = [r[0] for r in ct_rows if r[0]]
-		except Exception:
-			pass
+		effective_mod_id = mod_id if mod_id is not None else -dl_id
+		custom_tag_names: list[str] = list(custom_tags_by_mod.get(effective_mod_id, ()))
 
 		out.append(
 			{
@@ -5988,7 +5999,7 @@ def _search_mod_id_remote(name: str, api_key: str, game: str = DEFAULT_GAME) -> 
 	url = f"https://api.nexusmods.com/v1/games/{game}/mods.json?{params}"
 	headers = {
 		"apikey": api_key,
-		"User-Agent": "Project_ModManager_Rivals/0.8.1",
+		"User-Agent": "Project_ModManager_Rivals/0.8.2",
 		"Application-Name": "Project_ModManager_Rivals",
 	}
 	req = urllib.request.Request(url, headers=headers, method="GET")
@@ -6295,7 +6306,7 @@ def _resolve_nexus_download_candidates(
 	if api_key:
 		headers["apikey"] = api_key
 		headers["Application-Name"] = "MarvelRivalsModManager"
-		headers["Application-Version"] = "0.8.1"
+		headers["Application-Version"] = "0.8.2"
 	req = urllib.request.Request(api_url, headers=headers, method="GET")
 	try:
 		with urllib.request.urlopen(req, timeout=30) as resp:
@@ -6682,6 +6693,14 @@ def delete_local_downloads_endpoint(payload: Dict[str, Any] = Body(...)) -> Dict
 			id_values = [int(r[0]) for r in rows]
 		if not id_values:
 			return {"ok": True, "deleted": 0, "removed_mod_ids": []}
+		# Capture the affected asset paths BEFORE deleting: the pak rows they
+		# come from are removed by the delete's cascade.
+		delete_scope: Optional[List[str]] = None
+		try:
+			from core.db.db import conflict_scope_for_downloads
+			delete_scope = conflict_scope_for_downloads(conn, id_values)
+		except Exception:
+			logger.debug("conflict scope lookup failed; doing a full rebuild", exc_info=True)
 		deleted_count, removed_mod_ids, source_paths = delete_local_downloads(conn, id_values)
 		downloads_root = _downloads_root_from_env().resolve()
 		removed_files: List[str] = []
@@ -6725,14 +6744,21 @@ def delete_local_downloads_endpoint(payload: Dict[str, Any] = Body(...)) -> Dict
 				removed_files.append(str(resolved))
 			except Exception:
 				failed_files.append(str(resolved))
+		# Deleting the local_downloads rows already cascades to mod_paks,
+		# pak_assets and pak_tags_json, and no remaining pak's tags change. The
+		# old code re-ran library-wide asset + pak tagging here on every delete;
+		# all that is actually left behind is per-asset tags no pak uses anymore.
 		try:
-			from scripts import build_asset_tags as _bat  # type: ignore
-			from scripts import build_pak_tags as _bpt  # type: ignore
-			_bat.main([])
-			_bpt.main([])
+			conn.execute(
+				"DELETE FROM asset_tags WHERE asset_path NOT IN "
+				"(SELECT asset_path FROM pak_assets)"
+			)
+			conn.commit()
 		except Exception:
-			pass
-		_safe_rebuild_conflicts(conn, active_only=None, purpose="delete_local_downloads")
+			logger.debug("asset_tags orphan cleanup failed", exc_info=True)
+		_safe_rebuild_conflicts(
+			conn, active_only=None, purpose="delete_local_downloads", asset_scope=delete_scope
+		)
 		return {
 			"ok": True,
 			"deleted": deleted_count,
@@ -7300,7 +7326,14 @@ def set_active_paks(download_id: int, payload: Dict[str, Any] = Body(...)) -> Di
 	except Exception:
 		pass
 	if should_rebuild_conflicts:
-		_safe_rebuild_conflicts(conn, active_only=True, purpose="set_active_paks")
+		# Only this download's assets can have changed conflict status.
+		scope: Optional[List[str]] = None
+		try:
+			from core.db.db import conflict_scope_for_downloads
+			scope = conflict_scope_for_downloads(conn, [download_id])
+		except Exception:
+			logger.debug("conflict scope lookup failed; doing a full rebuild", exc_info=True)
+		_safe_rebuild_conflicts(conn, active_only=True, purpose="set_active_paks", asset_scope=scope)
 	try:
 		conn.close()
 	except Exception:
@@ -7516,7 +7549,6 @@ def get_local_download(download_id: int) -> Dict[str, Any]:
 			   variant_latest.version_key AS latest_version_key,
 			   variant_latest.name AS file_name
 			FROM local_downloads l
-			LEFT JOIN v_mods_with_latest_by_version overall_latest ON overall_latest.mod_id = l.mod_id
 			LEFT JOIN (
 				SELECT mod_id, file_id, version, uploaded_at, name, version_key,
 					   ROW_NUMBER() OVER (PARTITION BY mod_id, REPLACE(REPLACE(REPLACE(LOWER(name), ' ', ''), '-', ''), '_', '') ORDER BY uploaded_at DESC, file_id DESC) as rn
